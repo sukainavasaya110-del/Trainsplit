@@ -1,65 +1,82 @@
-// Train Split - live app using irctc.dev. No packages needed. Run: node index.js
+// Train Split v2 - all classes, all seat-change cuts, train changes with layover check. Run: node index.js
 import http from 'node:http';
 
 const KEY = process.env.IRCTC_API_KEY;
 const BASE = 'https://api.irctc.dev';
-const BUDGET = +process.env.CALL_BUDGET || 80;
-const QUOTAS = (process.env.QUOTAS || 'GN,RLGN,PQWL')
-  .split(',')
-  .map(s => s.trim().toUpperCase())
-  .filter(Boolean);
-const HUBS = (process.env.HUBS || 'ADI,BRC,ST,NDLS,BPL,NGP,KYN,PUNE,JP,RTM,BVI,MMCT')
-  .split(',')
-  .map(s => s.trim().toUpperCase())
-  .filter(Boolean);
+const BUDGET = +process.env.CALL_BUDGET || 250;
+const list = (v, d) => (v || d).split(',').map(s => s.trim().toUpperCase()).filter(Boolean);
+const QUOTAS = list(process.env.QUOTAS, 'GN,RLGN,PQWL');
+const SPLIT_QUOTAS = list(process.env.SPLIT_QUOTAS, 'GN,RLGN');
+const HUBS = list(process.env.HUBS, 'ADI,BRC,ST,NDLS,BPL,NGP,KYN,PUNE,JP,RTM,BVI,MMCT');
+const ALL_CLASSES = ['SL', '3A', '2A', '1A', '3E', 'CC', '2S', 'EC'];
+const DEFAULT_CLASSES = ['SL', '3A', '2A', '1A', '3E', 'CC', '2S'];
+const MAX_TRAINS = +process.env.MAX_TRAINS || 10;
+const MAX_TICKETS = +process.env.MAX_TICKETS || 4;
+const MAX_CHANGE_PLANS = +process.env.MAX_CHANGE_PLANS || 8;
 
 const cache = new Map();
 const hits = new Map();
 
-const arr = d =>
-  Array.isArray(d)
-    ? d
-    : (d && typeof d === 'object' && (d.data || d.trains || d.stations || d.route || d.results || d.availability || d.availabilities || d.calendar || d.schedule || d.halts || d.stops))
-      ? arr(d.data || d.trains || d.stations || d.route || d.results || d.availability || d.availabilities || d.calendar || d.schedule || d.halts || d.stops)
-      : [];
-
+const KEYS = ['data', 'trains', 'stations', 'route', 'results', 'availability', 'availabilities', 'calendar', 'schedule', 'halts', 'stops'];
+const arr = d => Array.isArray(d) ? d : (d && typeof d === 'object' && KEYS.some(k => d[k])) ? arr(d[KEYS.find(k => d[k])]) : [];
 const tno = t => String(t.trainNumber || t.trainNo || t.train_no || t.train_number || t.number || '').trim();
 const tname = t => t.trainName || t.train_name || t.name || '';
 const dep = t => t.departureTime || t.departure || t.dep || t.fromTime || t.from_time || '';
 const arrv = t => t.arrivalTime || t.arrival || t.arr || t.toTime || t.to_time || '';
 const scode = s => String(s.stationCode || s.code || s.station_code || s.stnCode || '').trim().toUpperCase();
 
-function parseMinutes(timeStr) {
-  if (!timeStr || typeof timeStr !== 'string') return null;
-  const m = timeStr.trim().match(/^(\d{1,2}):(\d{2})/);
-  if (!m) return null;
-  const h = +m[1];
-  const min = +m[2];
-  if (h > 23 || min > 59) return null;
-  return h * 60 + min;
+function parseMinutes(s) {
+  const m = typeof s === 'string' && s.trim().match(/^(\d{1,2}):(\d{2})/);
+  if (!m || +m[1] > 23 || +m[2] > 59) return null;
+  return +m[1] * 60 + +m[2];
 }
-
-function isValidConnection(arrTime, depTime, minBufferMins = 45) {
-  const a = parseMinutes(arrTime);
-  const d = parseMinutes(depTime);
-  if (a === null || d === null) return true; // Keep if API omits time format
-  let diff = d - a;
-  if (diff < 0) diff += 24 * 60; // Next-day departure
-  return diff >= minBufferMins;
+function parseDur(v) {
+  if (v == null || v === '') return null;
+  if (typeof v === 'number') return v > 0 ? Math.round(v) : null;
+  const s = String(v).trim();
+  let m = s.match(/^(\d{1,3}):(\d{2})$/);
+  if (m) return +m[1] * 60 + +m[2];
+  const d = s.match(/(\d+)\s*d/i), h = s.match(/(\d+)\s*h/i), mi = s.match(/(\d+)\s*m/i);
+  if (d || h || mi) return (d ? +d[1] * 1440 : 0) + (h ? +h[1] * 60 : 0) + (mi ? +mi[1] : 0);
+  return +s > 0 ? +s : null;
 }
+// Absolute minutes from midnight of the journey date. baseDay = days after journey date.
+function legTiming(t, baseDay) {
+  const d = parseMinutes(dep(t)), a = parseMinutes(arrv(t));
+  if (d === null) return null;
+  let dur = parseDur(t.duration ?? t.travelTime ?? t.travel_time ?? t.durationMinutes ?? t.duration_minutes ?? t.journeyTime ?? t.runTime);
+  if (dur === null && a !== null) dur = (a - d + 1440) % 1440;
+  if (dur === null) return null;
+  const depAbs = baseDay * 1440 + d;
+  return { depAbs, arrAbs: depAbs + dur, dur };
+}
+function addDays(iso, n) {
+  const d = new Date(iso + 'T00:00:00Z');
+  d.setUTCDate(d.getUTCDate() + n);
+  const y = d.getUTCFullYear(), m = String(d.getUTCMonth() + 1).padStart(2, '0'), dd = String(d.getUTCDate()).padStart(2, '0');
+  return { iso: `${y}-${m}-${dd}`, dmy: `${dd}-${m}-${y}` };
+}
+function offered(t) {
+  let v = t.classes || t.availableClasses || t.classesAvailable || t.class_types || t.classType || t.classTypes;
+  if (typeof v === 'string') v = v.split(/[,\s|]+/);
+  if (!Array.isArray(v) || !v.length) return null;
+  const out = v.map(x => typeof x === 'string' ? x : (x && (x.code || x.classCode || x.class || x.name || ''))).map(s => String(s).trim().toUpperCase()).filter(Boolean);
+  return out.length ? out : null;
+}
+const classesFor = (t, wanted) => {
+  const o = offered(t);
+  const f = o ? wanted.filter(x => o.includes(x)) : wanted;
+  return f.length ? f : wanted;
+};
 
 async function api(c, path) {
   const h = cache.get(path);
   if (h && Date.now() - h.t < 6e5) return h.v;
-  if (!KEY) throw new Error('The server has no IRCTC_API_KEY yet. Add it in Secrets.');
-  if (++c.n > BUDGET) throw new Error('BUDGET');
-
-  const r = await fetch(BASE + path, {
-    headers: { 'x-api-key': KEY, accept: 'application/json' }
-  });
+  if (!KEY) throw new Error('The server has no IRCTC_API_KEY yet. Add it in Environment.');
+  if (++c.n > c.max) throw new Error('BUDGET');
+  const r = await fetch(BASE + path, { headers: { 'x-api-key': KEY, accept: 'application/json' } });
   if (r.status === 401 || r.status === 403) throw new Error('The API key was rejected. Check IRCTC_API_KEY.');
   if (r.status === 429) throw new Error('API limit reached. Try again later.');
-
   const v = await r.json().catch(() => ({}));
   cache.set(path, { t: Date.now(), v });
   return v;
@@ -71,178 +88,176 @@ const between = (c, a, b, iso) =>
 async function routeStops(c, no) {
   const v = await api(c, `/api/v1/trains/${encodeURIComponent(no)}`);
   const d = v.data || v;
-  const rawList = arr(d.route || d.halts || d.stops || d.schedule || d.stations);
-  return rawList
-    .map(item => ({
-      code: scode(item),
-      arr: arrv(item),
-      dep: dep(item)
-    }))
+  return arr(d.route || d.halts || d.stops || d.schedule || d.stations)
+    .map(x => ({ code: scode(x), arr: arrv(x), dep: dep(x) }))
     .filter(x => x.code);
 }
 
 function evaluateAvailabilityText(text) {
   if (!text) return null;
-  // Explicit non-available statuses without an AVAILABLE/AVL marker
-  if (/\b(REGRET|WL|WAITLIST|NOT\s*AVAILABLE|TRAIN\s*CANCELLED|CANCELLED)\b/i.test(text) &&
-      !/\b(AVAILABLE|AVL|CURR_AVBL)\b/i.test(text)) {
-    return { ok: false, seats: 0 };
-  }
-
-  const numMatch = text.match(/(?:AVAILABLE|AVL|CURR_AVBL)[\s:\-_a-zA-Z]*?(\d+)/i);
-  if (numMatch) {
-    const seats = +numMatch[1];
-    return seats > 0 ? { ok: true, seats } : { ok: false, seats: 0 };
-  }
-
-  if (/\b(AVAILABLE|AVL|CURR_AVBL)\b/i.test(text)) {
-    return { ok: true, seats: 1 };
-  }
-
+  if (/"(available|isAvailable|is_available|bookable)"\s*:\s*false/i.test(text)) return { ok: false, seats: 0 };
+  if (/\b(REGRET|WL|WAITLIST|NOT\s*AVAILABLE|TRAIN\s*CANCELLED|CANCELLED)\b/i.test(text) && !/\b(AVAILABLE|AVL|CURR_AVBL)\b/i.test(text)) return { ok: false, seats: 0 };
+  const n = text.match(/(?:AVAILABLE|AVL|CURR_AVBL)[\s:\-_a-zA-Z]*?(\d+)/i);
+  if (n) return +n[1] > 0 ? { ok: true, seats: +n[1] } : { ok: false, seats: 0 };
+  if (/\b(AVAILABLE|AVL|CURR_AVBL)\b/i.test(text)) return { ok: true, seats: 1 };
   return null;
 }
 
+const hasDate = s => /\d{4}-\d{2}-\d{2}|\d{2}-\d{2}-\d{4}/.test(s);
+
 async function avSingleQuota(c, no, a, b, p, quota) {
-  const v = await api(
-    c,
-    `/api/v1/trains/${encodeURIComponent(no)}/availability?from=${encodeURIComponent(a)}&to=${encodeURIComponent(b)}&date=${encodeURIComponent(p.dmy)}&class=${encodeURIComponent(p.cls)}&quota=${encodeURIComponent(quota)}`
-  );
+  const v = await api(c, `/api/v1/trains/${encodeURIComponent(no)}/availability?from=${encodeURIComponent(a)}&to=${encodeURIComponent(b)}&date=${encodeURIComponent(p.dmy)}&class=${encodeURIComponent(p.cls)}&quota=${encodeURIComponent(quota)}`);
   const root = v.data || v;
-  const list = arr(root);
-
-  for (const item of list) {
-    if (!item || typeof item !== 'object') continue;
+  const items = arr(root).filter(x => x && typeof x === 'object');
+  const dated = items.filter(x => hasDate(JSON.stringify(x)));
+  // Only look at the journey date; never count another date's seats.
+  const pool = dated.length
+    ? dated.filter(x => { const r = JSON.stringify(x); return r.includes(p.iso) || r.includes(p.dmy); })
+    : (items.length ? items : [root]);
+  for (const item of pool) {
     const raw = JSON.stringify(item);
-    const matchesDate = raw.includes(p.iso) || raw.includes(p.dmy);
-    if (!matchesDate) continue;
-
-    const statusField = String(
-      item.status || item.currentStatus || item.availabilityStatus || item.avlStatus || item.type || item.label || ''
-    );
-    const parsed = evaluateAvailabilityText(`${statusField} ${raw}`);
-    if (parsed && parsed.ok) return { ...parsed, quota };
+    const st = String(item.status || item.currentStatus || item.availabilityStatus || item.avlStatus || item.type || item.label || '');
+    const r = evaluateAvailabilityText(`${st} ${raw}`);
+    if (r && r.ok) return { ...r, quota };
   }
-
-  const fallback = evaluateAvailabilityText(JSON.stringify(root));
-  if (fallback && fallback.ok) return { ...fallback, quota };
   return { ok: false, seats: 0, quota };
 }
 
-async function av(c, no, a, b, p) {
-  for (const quota of QUOTAS) {
-    const res = await avSingleQuota(c, no, a, b, p, quota);
-    if (res.ok) return res;
+async function av(c, no, a, b, p, quotas = QUOTAS) {
+  for (const q of quotas) {
+    const r = await avSingleQuota(c, no, a, b, p, q);
+    if (r.ok) return r;
   }
-  return { ok: false, seats: 0, quota: QUOTAS[0] || 'GN' };
+  return { ok: false, seats: 0, quota: quotas[0] || 'GN' };
 }
 
+// Every class that has a seat for this leg
+async function classAvail(c, no, a, b, day, classes) {
+  const out = await Promise.all(classes.map(async cls => {
+    const r = await av(c, no, a, b, { ...day, cls }, SPLIT_QUOTAS);
+    return r.ok ? { cls, seats: r.seats, quota: r.quota } : null;
+  }));
+  return out.filter(Boolean);
+}
+
+// Same train, one class: fewest tickets using seat changes. Whole trip first,
+// else binary-search the farthest station reachable from each start (seats free
+// for a longer stretch are also free for any shorter stretch inside it).
 async function seatChange(c, no, stops, i, j, p) {
   const tix = [];
   let k = i;
   while (k < j) {
-    let foundIdx = -1;
-    // Try longest forward hop first; if none has seats, try shorter hops
-    for (let e = j; e > k; e--) {
-      const a = await av(c, no, stops[k].code, stops[e].code, p);
-      if (a.ok) {
-        foundIdx = e;
-        tix.push({
-          from: stops[k].code,
-          to: stops[e].code,
-          seats: a.seats,
-          quota: a.quota
-        });
-        break;
+    if (tix.length >= MAX_TICKETS) return null;
+    let best;
+    const whole = await av(c, no, stops[k].code, stops[j].code, p, QUOTAS);
+    if (whole.ok) best = { e: j, a: whole };
+    else if (j - k > 1) {
+      const first = await av(c, no, stops[k].code, stops[k + 1].code, p, SPLIT_QUOTAS);
+      if (!first.ok) return null;
+      best = { e: k + 1, a: first };
+      let lo = k + 1, hi = j - 1;
+      while (lo < hi) {
+        const mid = Math.ceil((lo + hi) / 2);
+        const r = await av(c, no, stops[k].code, stops[mid].code, p, SPLIT_QUOTAS);
+        if (r.ok) { lo = mid; best = { e: mid, a: r }; } else hi = mid - 1;
       }
-    }
-    if (foundIdx < 0 || tix.length > 4) return null;
-    k = foundIdx;
+    } else return null;
+    tix.push({ from: stops[k].code, to: stops[best.e].code, seats: best.a.seats, quota: best.a.quota, dep: stops[k].dep, arr: stops[best.e].arr });
+    k = best.e;
   }
   return tix;
 }
 
-async function search(p) {
-  const c = { n: 0 };
-  const plans = [];
-  const { from, to, iso } = p;
-  let note = '';
-
-  try {
-    const direct = await between(c, from, to, iso);
-    for (const t of direct.slice(0, 6)) {
-      const no = tno(t);
-      if (!no) continue;
-      const stops = await routeStops(c, no);
-      const i = stops.findIndex(s => s.code === from);
-      const j = stops.findIndex(s => s.code === to);
-      if (i < 0 || j <= i) continue;
-
-      const tix = await seatChange(c, no, stops, i, j, p);
-      if (tix) {
-        plans.push({
-          type: tix.length > 1 ? 'seat-change' : 'direct',
-          legs: tix.map(x => ({
-            train: no,
-            name: tname(t),
-            dep: dep(t),
-            arr: arrv(t),
-            ...x
-          }))
-        });
-      }
+// Phase 1: direct trains, with every class and every seat-change cut
+async function singleTrain(c, p, plans) {
+  const direct = await between(c, p.from, p.to, p.iso);
+  for (const t of direct.slice(0, MAX_TRAINS)) {
+    const no = tno(t);
+    if (!no) continue;
+    const stops = await routeStops(c, no);
+    const i = stops.findIndex(s => s.code === p.from), j = stops.findIndex(s => s.code === p.to);
+    if (i < 0 || j <= i) continue;
+    const res = await Promise.all(classesFor(t, p.classes).map(async cls => ({ cls, tix: await seatChange(c, no, stops, i, j, { ...p, cls }) })));
+    const merged = new Map();
+    for (const { cls, tix } of res) {
+      if (!tix) continue;
+      const key = tix.map(x => x.from + '>' + x.to).join('|');
+      if (!merged.has(key)) merged.set(key, tix.map(x => ({ train: no, name: tname(t), from: x.from, to: x.to, dep: x.dep, arr: x.arr, date: p.iso, avail: [] })));
+      const legs = merged.get(key);
+      tix.forEach((x, n) => legs[n].avail.push({ cls, seats: x.seats, quota: x.quota }));
     }
-
-    if (!plans.length) {
-      for (const h of HUBS) {
-        if (h === from || h === to) continue;
-        const t1List = await between(c, from, h, iso);
-        if (!t1List.length) continue;
-        const t2List = await between(c, h, to, iso);
-        if (!t2List.length) continue;
-
-        const firstTrain = t1List[0];
-        const secondTrain = t2List.find(t2 => isValidConnection(arrv(firstTrain), dep(t2), 45)) || t2List[0];
-
-        const a = await av(c, tno(firstTrain), from, h, p);
-        if (!a.ok) continue;
-        const b = await av(c, tno(secondTrain), h, to, p);
-        if (!b.ok) continue;
-
-        plans.push({
-          type: 'train-change',
-          legs: [
-            {
-              train: tno(firstTrain),
-              name: tname(firstTrain),
-              dep: dep(firstTrain),
-              arr: arrv(firstTrain),
-              from,
-              to: h,
-              seats: a.seats,
-              quota: a.quota
-            },
-            {
-              train: tno(secondTrain),
-              name: tname(secondTrain),
-              dep: dep(secondTrain),
-              arr: arrv(secondTrain),
-              from: h,
-              to,
-              seats: b.seats,
-              quota: b.quota
-            }
-          ]
-        });
-        if (plans.length >= 3) break;
-      }
+    const tm = legTiming(t, 0);
+    for (const legs of merged.values()) {
+      if (legs.length === 1) { legs[0].dep = dep(t) || legs[0].dep; legs[0].arr = arrv(t) || legs[0].arr; }
+      plans.push({ type: legs.length > 1 ? 'seat-change' : 'direct', totalMins: tm ? tm.dur : null, legs });
     }
-  } catch (e) {
-    note = e.message === 'BUDGET'
-      ? 'Stopped early to protect your free credits. Raise CALL_BUDGET or narrow HUBS to search deeper.'
-      : e.message;
   }
+}
 
-  return { plans, calls: c.n, note };
+// Phase 2: two trains via every change station, only pairs whose wait is inside min..max
+async function trainChange(c, p, plans) {
+  const cand = [];
+  const hubs = [...new Set([...p.hubs, ...HUBS])].filter(h => h !== p.from && h !== p.to);
+  for (const h of hubs) {
+    const l1 = await between(c, p.from, h, p.iso);
+    if (!l1.length) continue;
+    const t1s = l1.map(t => ({ t, tm: legTiming(t, 0) }));
+    const maxArr = Math.max(0, ...t1s.map(x => x.tm ? x.tm.arrAbs : 0));
+    const maxDay = Math.min(3, Math.floor((maxArr + p.maxLay) / 1440));
+    const t2s = [];
+    for (let d = 0; d <= maxDay; d++) {
+      const day = addDays(p.iso, d);
+      for (const t of await between(c, h, p.to, day.iso)) t2s.push({ t, day, tm: legTiming(t, d) });
+    }
+    for (const a of t1s) for (const b of t2s) {
+      if (tno(a.t) === tno(b.t)) continue;
+      let layover = null, total = null;
+      if (a.tm && b.tm) {
+        layover = b.tm.depAbs - a.tm.arrAbs;
+        if (layover < p.minLay || layover > p.maxLay) continue;
+        total = b.tm.arrAbs - a.tm.depAbs;
+      }
+      cand.push({ h, a: a.t, b: b.t, bd: b.day, layover, total });
+    }
+  }
+  cand.sort((x, y) => (x.total ?? 1e9) - (y.total ?? 1e9) || (x.layover ?? 1e9) - (y.layover ?? 1e9));
+  const day0 = { iso: p.iso, dmy: p.dmy };
+  let found = 0;
+  for (const x of cand.slice(0, 60)) {
+    if (found >= MAX_CHANGE_PLANS) break;
+    const v1 = await classAvail(c, tno(x.a), p.from, x.h, day0, classesFor(x.a, p.classes));
+    if (!v1.length) continue;
+    const v2 = await classAvail(c, tno(x.b), x.h, p.to, x.bd, classesFor(x.b, p.classes));
+    if (!v2.length) continue;
+    plans.push({
+      type: 'train-change', totalMins: x.total, layover: x.layover, hub: x.h,
+      legs: [
+        { train: tno(x.a), name: tname(x.a), from: p.from, to: x.h, dep: dep(x.a), arr: arrv(x.a), date: p.iso, avail: v1 },
+        { train: tno(x.b), name: tname(x.b), from: x.h, to: p.to, dep: dep(x.b), arr: arrv(x.b), date: x.bd.iso, avail: v2 }
+      ]
+    });
+    found++;
+  }
+}
+
+async function search(p) {
+  const c = { n: 0, max: Math.floor(BUDGET * 0.4) };
+  const plans = [];
+  const notes = [];
+  const phase = async (fn, label) => {
+    try { await fn(c, p, plans); }
+    catch (e) {
+      if (e.message !== 'BUDGET') throw e;
+      notes.push(label + ' stopped early to protect your free credits. Raise CALL_BUDGET, untick classes or reduce change stations to search deeper.');
+    }
+  };
+  try {
+    await phase(singleTrain, 'Same-train search');
+    c.max = BUDGET;
+    await phase(trainChange, 'Train-change search');
+  } catch (e) { notes.push(e.message); }
+  plans.sort((x, y) => (x.totalMins ?? 1e9) - (y.totalMins ?? 1e9) || x.legs.length - y.legs.length);
+  return { plans: plans.slice(0, 20), calls: c.n, note: notes.join(' ') };
 }
 
 const send = (r, o, s = 200) => {
@@ -254,32 +269,46 @@ const PAGE = `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta n
 <style>:root{--ink:#14181f;--blue:#1b2b6b;--sig:#f2b705;--bg:#eef1f6;--line:#cdd4e3}*{box-sizing:border-box}body{margin:0;font:16px/1.5 "Segoe UI",system-ui,sans-serif;background:var(--bg);color:var(--ink)}
 header{background:var(--blue);color:#fff;padding:20px 16px 26px;border-bottom:6px solid var(--sig)}h1{margin:0;font-size:26px}header p{margin:4px 0 0;opacity:.85}
 main{max-width:720px;margin:-14px auto 40px;padding:0 12px}form,.ticket{background:#fff;border:1px solid var(--line);border-radius:10px;padding:14px;margin-bottom:14px}
-form{display:grid;grid-template-columns:1fr 1fr;gap:10px}label{font-size:13px;font-weight:600;display:block;margin-bottom:3px}input,select,button{width:100%;padding:10px;font:inherit;border:1px solid var(--line);border-radius:8px}
+form{display:grid;grid-template-columns:1fr 1fr;gap:10px}.full{grid-column:1/-1}label{font-size:13px;font-weight:600;display:block;margin-bottom:3px}input,select,button{width:100%;padding:10px;font:inherit;border:1px solid var(--line);border-radius:8px}
+.cl label{display:inline-flex;gap:5px;align-items:center;margin:0 12px 6px 0}.cl input{width:auto;padding:0}
 button{grid-column:1/-1;background:var(--blue);color:#fff;border:0;font-weight:700}:focus-visible{outline:3px solid var(--sig)}
-.ticket{border-left:8px solid var(--blue)}.ticket h3{margin:0 0 8px}.leg{display:flex;gap:10px;justify-content:space-between;padding:8px 0;border-top:2px dashed var(--line)}.leg b{display:block}.seats{color:#17692c;font-weight:700;white-space:nowrap;text-align:right}.quota{font-size:12px;color:#475569;font-weight:600}
+.ticket{border-left:8px solid var(--blue)}.ticket h3{margin:0}.sub{font-size:13px;color:#475569;margin-bottom:6px}.leg{padding:8px 0;border-top:2px dashed var(--line)}
+.chip{display:inline-block;background:#e6f4ea;color:#17692c;border-radius:6px;padding:2px 8px;margin:3px 4px 0 0;font-size:13px;font-weight:700}
+.wait{background:#fff7d6;border:1px solid #e8cf63;border-radius:8px;padding:6px 10px;margin:8px 0;font-size:14px;font-weight:600}
 .msg{padding:12px;background:#fff7d6;border:1px solid #e8cf63;border-radius:8px;margin-bottom:10px}@media(max-width:480px){form{grid-template-columns:1fr}}</style></head><body>
-<header><h1>Train Split</h1><p>Find direct tickets, same-train split tickets, or connecting trains using live availability.</p></header>
+<header><h1>Train Split</h1><p>All classes, all seat-change cuts and train changes with waiting time checked.</p></header>
 <main><form id="f"><div><label for="from">From (station code)</label><input id="from" list="st" placeholder="BVC" autocomplete="off" required></div>
 <div><label for="to">To (station code)</label><input id="to" list="st" placeholder="BCT" autocomplete="off" required></div>
-<div><label for="date">Journey date</label><input id="date" type="date" required></div>
-<div><label for="cls">Class</label><select id="cls"><option>SL</option><option>3A</option><option>2A</option><option>1A</option><option>3E</option><option>CC</option><option>2S</option></select></div>
-<datalist id="st"></datalist><button>Find routes</button></form><div id="out"></div></main>
+<div class="full"><label for="date">Journey date</label><input id="date" type="date" required></div>
+<div><label for="minLay">Minimum wait to change trains</label><select id="minLay"><option value="30">30 min</option><option value="45" selected>45 min</option><option value="60">1 hour</option><option value="90">1.5 hours</option><option value="120">2 hours</option></select></div>
+<div><label for="maxLay">Maximum wait</label><select id="maxLay"><option value="180">3 hours</option><option value="360" selected>6 hours</option><option value="720">12 hours</option><option value="1440">24 hours</option></select></div>
+<div class="full cl" id="cl"><label style="display:block">Classes to check (fewer classes use fewer credits)</label>
+<label><input type="checkbox" value="SL" checked>SL</label><label><input type="checkbox" value="3A" checked>3A</label><label><input type="checkbox" value="2A" checked>2A</label><label><input type="checkbox" value="1A" checked>1A</label><label><input type="checkbox" value="3E" checked>3E</label><label><input type="checkbox" value="CC" checked>CC</label><label><input type="checkbox" value="2S" checked>2S</label><label><input type="checkbox" value="EC">EC</label></div>
+<div class="full"><label for="hubs">Extra change stations (optional, codes with commas)</label><input id="hubs" placeholder="RTM, KOTA"></div>
+<datalist id="st"></datalist><button>Find all routes</button></form><div id="out"></div></main>
 <script>
 var $=function(i){return document.getElementById(i)};$('date').min=new Date().toISOString().slice(0,10);
 function esc(s){return String(s==null?'':s).replace(/[&<>"]/g,function(c){return{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]})}
+function hm(m){if(m==null||isNaN(m))return '';var h=Math.floor(m/60),n=m%60;return h+'h '+(n<10?'0':'')+n+'m'}
+function chips(a){return (a||[]).map(function(x){return '<span class="chip">'+esc(x.cls)+': '+(x.seats>1?x.seats+' seats':'available')+(x.quota?' ('+esc(x.quota)+')':'')+'</span>'}).join('')}
 var tm;['from','to'].forEach(function(id){$(id).addEventListener('input',function(e){clearTimeout(tm);var v=e.target.value;if(v.length<3)return;
  tm=setTimeout(function(){fetch('/api/stations?q='+encodeURIComponent(v)).then(function(r){return r.json()}).then(function(r){
   $('st').innerHTML=(r||[]).map(function(s){return '<option value="'+esc(s.stationCode||s.code)+'">'+esc(s.stationName||s.name)+'</option>'}).join('')}).catch(function(){})},350)})});
 var LAB={'direct':'Direct ticket','seat-change':'Same train, split tickets','train-change':'Change trains'};
-$('f').addEventListener('submit',function(e){e.preventDefault();var d=$('date').value.split('-');
- $('out').innerHTML='<div class="msg">Searching live data across quotas and routes. This can take a minute.</div>';
- var q=new URLSearchParams({from:$('from').value.trim(),to:$('to').value.trim(),iso:$('date').value,dmy:d[2]+'-'+d[1]+'-'+d[0],cls:$('cls').value});
+function leg(l){return '<div class="leg"><b>'+esc(l.train)+' '+esc(l.name)+'</b><br>Ticket: '+esc(l.from)+' to '+esc(l.to)+'<br><small>'+esc(l.dep)+(l.arr?' to '+esc(l.arr):'')+(l.date?' (leaves '+esc(l.date)+')':'')+'</small><div>'+chips(l.avail)+'</div></div>'}
+$('f').addEventListener('submit',function(e){e.preventDefault();
+ var cls=[].map.call(document.querySelectorAll('#cl input:checked'),function(x){return x.value}).join(',');
+ if(!cls){$('out').innerHTML='<div class="msg">Tick at least one class.</div>';return}
+ var d=$('date').value.split('-');
+ $('out').innerHTML='<div class="msg">Searching all splits, trains and classes. This can take a minute or two.</div>';
+ var q=new URLSearchParams({from:$('from').value.trim(),to:$('to').value.trim(),iso:$('date').value,dmy:d[2]+'-'+d[1]+'-'+d[0],classes:cls,minLay:$('minLay').value,maxLay:$('maxLay').value,hubs:$('hubs').value});
  fetch('/api/search?'+q).then(function(r){return r.json()}).then(function(r){
   if(!r.plans){$('out').innerHTML='<div class="msg">'+esc(r.error||'Something went wrong.')+'</div>';return}
-  var h=r.plans.length?r.plans.map(function(p){return '<div class="ticket"><h3>'+LAB[p.type]+'</h3>'+p.legs.map(function(l){
-   return '<div class="leg"><div><b>'+esc(l.train)+' '+esc(l.name)+'</b>Ticket: '+esc(l.from)+' to '+esc(l.to)+'<br><small>'+esc(l.dep)+(l.arr?' to '+esc(l.arr):'')+'</small></div><div class="seats">'+(l.seats>1?l.seats+' seats free':'Available')+(l.quota?'<div class="quota">Quota: '+esc(l.quota)+'</div>':'')+'</div></div>'}).join('')+
-   (p.type==='seat-change'?'<div class="msg">Book each segment separately and check whether you keep the same berth or shift seats.</div>':'')+
-   (p.type==='train-change'?'<div class="msg">Check that the first train reaches the change station well before the second one leaves.</div>':'')+'</div>'}).join(''):'<div class="msg">No route with free seats found. Try another date or class.</div>';
+  var h=r.plans.length?r.plans.map(function(p){
+   var sub=(p.totalMins?'Total '+hm(p.totalMins):'')+(p.type==='train-change'&&p.layover!=null?' | wait '+hm(p.layover)+' at '+esc(p.hub):'')+(p.legs.length>1&&p.type==='seat-change'?' | '+p.legs.length+' tickets':'');
+   var body=p.legs.map(function(l,n){return leg(l)+(p.type==='train-change'&&n===0?'<div class="wait">Change at '+esc(p.hub)+(p.layover!=null?': wait '+hm(p.layover):': check the timings yourself')+'</div>':'')}).join('');
+   return '<div class="ticket"><h3>'+LAB[p.type]+'</h3><div class="sub">'+sub+'</div>'+body+
+   (p.type==='seat-change'?'<div class="msg">Book each ticket separately; you may need to shift seats at the change station.</div>':'')+'</div>'}).join(''):'<div class="msg">No route with free seats found. Try another date, wider waiting time or more classes.</div>';
   if(r.note)h+='<div class="msg">'+esc(r.note)+'</div>';$('out').innerHTML=h+'<p><small>'+r.calls+' live lookups used.</small></p>'
  }).catch(function(){$('out').innerHTML='<div class="msg">Could not reach the server.</div>'})});
 </script></body></html>`;
@@ -294,18 +323,25 @@ http.createServer(async (req, res) => {
       if (h.length >= 10) return send(res, { error: 'Too many searches from your network. Try again in an hour.' }, 429);
       h.push(Date.now());
       hits.set(ip, h);
-
-      const p = { from: (q.from || '').toUpperCase(), to: (q.to || '').toUpperCase(), iso: q.iso, dmy: q.dmy, cls: q.cls || 'SL' };
-      if (!/^[A-Z]{1,5}$/.test(p.from) || !/^[A-Z]{1,5}$/.test(p.to) || !p.iso || !p.dmy) {
+      const p = {
+        from: (q.from || '').toUpperCase(), to: (q.to || '').toUpperCase(), iso: q.iso || '', dmy: q.dmy || '',
+        classes: list(q.classes, '').filter(x => ALL_CLASSES.includes(x)),
+        minLay: Math.min(Math.max(+q.minLay || 45, 0), 600),
+        maxLay: Math.min(Math.max(+q.maxLay || 360, 60), 1440),
+        hubs: list(q.hubs, '').filter(x => /^[A-Z]{1,5}$/.test(x)).slice(0, 8)
+      };
+      if (!p.classes.length) p.classes = DEFAULT_CLASSES;
+      if (p.maxLay < p.minLay) p.maxLay = p.minLay;
+      if (!/^[A-Z]{1,5}$/.test(p.from) || !/^[A-Z]{1,5}$/.test(p.to) || !/^\d{4}-\d{2}-\d{2}$/.test(p.iso) || !/^\d{2}-\d{2}-\d{4}$/.test(p.dmy)) {
         return send(res, { error: 'Enter valid station codes and a date.' }, 400);
       }
       return send(res, await search(p));
     }
     if (u.pathname === '/api/stations') {
-      return send(res, arr(await api({ n: 0 }, '/api/v1/trains/stations?q=' + encodeURIComponent(q.q || ''))));
+      return send(res, arr(await api({ n: 0, max: 5 }, '/api/v1/trains/stations?q=' + encodeURIComponent(q.q || ''))));
     }
     if (u.pathname === '/api/raw' && process.env.DEBUG === '1' && String(q.path).startsWith('/api/v1/')) {
-      return send(res, await api({ n: 0 }, q.path));
+      return send(res, await api({ n: 0, max: 5 }, q.path));
     }
     res.writeHead(200, { 'content-type': 'text/html' });
     res.end(PAGE);
