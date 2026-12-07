@@ -10,9 +10,9 @@ const SPLIT_QUOTAS = list(process.env.SPLIT_QUOTAS, 'GN,RLGN');
 const HUBS = list(process.env.HUBS, 'ADI,BRC,ST,NDLS,BPL,NGP,KYN,PUNE,JP,RTM,BVI,MMCT');
 const ALL_CLASSES = ['SL', '3A', '2A', '1A', '3E', 'CC', '2S', 'EC'];
 const DEFAULT_CLASSES = ['SL', '3A', '2A', '1A', '3E', 'CC', '2S'];
-const MAX_TRAINS = +process.env.MAX_TRAINS || 10;
+const MAX_TRAINS = +process.env.MAX_TRAINS || 4;
 const MAX_TICKETS = +process.env.MAX_TICKETS || 4;
-const MAX_CHANGE_PLANS = +process.env.MAX_CHANGE_PLANS || 8;
+const MAX_PLANS = +process.env.MAX_PLANS || 2;
 
 const cache = new Map();
 const hits = new Map();
@@ -69,14 +69,25 @@ const classesFor = (t, wanted) => {
   return f.length ? f : wanted;
 };
 
+const GAP = +process.env.CALL_GAP_MS || 400;
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+let chain = Promise.resolve();
+const slot = () => (chain = chain.then(() => sleep(GAP)));
+
 async function api(c, path) {
   const h = cache.get(path);
   if (h && Date.now() - h.t < 6e5) return h.v;
   if (!KEY) throw new Error('The server has no IRCTC_API_KEY yet. Add it in Environment.');
   if (++c.n > c.max) throw new Error('BUDGET');
-  const r = await fetch(BASE + path, { headers: { 'x-api-key': KEY, accept: 'application/json' } });
+  let r;
+  for (let tries = 0; tries < 4; tries++) {
+    await slot();
+    r = await fetch(BASE + path, { headers: { 'x-api-key': KEY, accept: 'application/json' } });
+    if (r.status !== 429) break;
+    await sleep(2000 * (tries + 1));
+  }
   if (r.status === 401 || r.status === 403) throw new Error('The API key was rejected. Check IRCTC_API_KEY.');
-  if (r.status === 429) throw new Error('API limit reached. Try again later.');
+  if (r.status === 429) throw new Error('API limit reached. Wait a few minutes and try again. If it keeps happening, check your remaining credits on irctc.dev.');
   const v = await r.json().catch(() => ({}));
   cache.set(path, { t: Date.now(), v });
   return v;
@@ -172,6 +183,7 @@ async function seatChange(c, no, stops, i, j, p) {
 async function singleTrain(c, p, plans) {
   const direct = await between(c, p.from, p.to, p.iso);
   for (const t of direct.slice(0, MAX_TRAINS)) {
+    if (plans.length >= MAX_PLANS) break;
     const no = tno(t);
     if (!no) continue;
     const stops = await routeStops(c, no);
@@ -223,8 +235,8 @@ async function trainChange(c, p, plans) {
   cand.sort((x, y) => (x.total ?? 1e9) - (y.total ?? 1e9) || (x.layover ?? 1e9) - (y.layover ?? 1e9));
   const day0 = { iso: p.iso, dmy: p.dmy };
   let found = 0;
-  for (const x of cand.slice(0, 60)) {
-    if (found >= MAX_CHANGE_PLANS) break;
+  for (const x of cand.slice(0, 12)) {
+    if (plans.length >= MAX_PLANS) break;
     const v1 = await classAvail(c, tno(x.a), p.from, x.h, day0, classesFor(x.a, p.classes));
     if (!v1.length) continue;
     const v2 = await classAvail(c, tno(x.b), x.h, p.to, x.bd, classesFor(x.b, p.classes));
@@ -254,10 +266,10 @@ async function search(p) {
   try {
     await phase(singleTrain, 'Same-train search');
     c.max = BUDGET;
-    await phase(trainChange, 'Train-change search');
+    if (plans.length < MAX_PLANS) await phase(trainChange, 'Train-change search');
   } catch (e) { notes.push(e.message); }
   plans.sort((x, y) => (x.totalMins ?? 1e9) - (y.totalMins ?? 1e9) || x.legs.length - y.legs.length);
-  return { plans: plans.slice(0, 20), calls: c.n, note: notes.join(' ') };
+  return { plans: plans.slice(0, MAX_PLANS), calls: c.n, note: notes.join(' ') };
 }
 
 const send = (r, o, s = 200) => {
@@ -308,7 +320,7 @@ $('f').addEventListener('submit',function(e){e.preventDefault();
    var sub=(p.totalMins?'Total '+hm(p.totalMins):'')+(p.type==='train-change'&&p.layover!=null?' | wait '+hm(p.layover)+' at '+esc(p.hub):'')+(p.legs.length>1&&p.type==='seat-change'?' | '+p.legs.length+' tickets':'');
    var body=p.legs.map(function(l,n){return leg(l)+(p.type==='train-change'&&n===0?'<div class="wait">Change at '+esc(p.hub)+(p.layover!=null?': wait '+hm(p.layover):': check the timings yourself')+'</div>':'')}).join('');
    return '<div class="ticket"><h3>'+LAB[p.type]+'</h3><div class="sub">'+sub+'</div>'+body+
-   (p.type==='seat-change'?'<div class="msg">Book each ticket separately; you may need to shift seats at the change station.</div>':'')+'</div>'}).join(''):'<div class="msg">No route with free seats found. Try another date, wider waiting time or more classes.</div>';
+   (p.type==='seat-change'?'<div class="msg">Book each ticket separately; you may need to shift seats at the change station.</div>':'')+'</div>'}).join(''):(r.note?'':'<div class="msg">No route with free seats found. Try another date, wider waiting time or more classes.</div>');
   if(r.note)h+='<div class="msg">'+esc(r.note)+'</div>';$('out').innerHTML=h+'<p><small>'+r.calls+' live lookups used.</small></p>'
  }).catch(function(){$('out').innerHTML='<div class="msg">Could not reach the server.</div>'})});
 </script></body></html>`;
