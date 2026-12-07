@@ -70,6 +70,9 @@ const classesFor = (t, wanted) => {
 };
 
 const GAP = +process.env.CALL_GAP_MS || 400;
+const MAX_SECONDS = +process.env.MAX_SECONDS || 45;
+const LIMIT_MSG = 'API limit reached. Wait a few minutes and try again. If it keeps happening, check your remaining credits on irctc.dev.';
+let blocked = 0;
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 let chain = Promise.resolve();
 const slot = () => (chain = chain.then(() => sleep(GAP)));
@@ -78,16 +81,18 @@ async function api(c, path) {
   const h = cache.get(path);
   if (h && Date.now() - h.t < 6e5) return h.v;
   if (!KEY) throw new Error('The server has no IRCTC_API_KEY yet. Add it in Environment.');
+  if (Date.now() < blocked) throw new Error(LIMIT_MSG);
+  if (Date.now() > c.deadline) throw new Error('TIME');
   if (++c.n > c.max) throw new Error('BUDGET');
   let r;
-  for (let tries = 0; tries < 4; tries++) {
+  for (let tries = 0; tries < 2; tries++) {
     await slot();
     r = await fetch(BASE + path, { headers: { 'x-api-key': KEY, accept: 'application/json' } });
     if (r.status !== 429) break;
-    await sleep(2000 * (tries + 1));
+    await sleep(1500 * (tries + 1));
   }
   if (r.status === 401 || r.status === 403) throw new Error('The API key was rejected. Check IRCTC_API_KEY.');
-  if (r.status === 429) throw new Error('API limit reached. Wait a few minutes and try again. If it keeps happening, check your remaining credits on irctc.dev.');
+  if (r.status === 429) { blocked = Date.now() + 6e4; throw new Error(LIMIT_MSG); }
   const v = await r.json().catch(() => ({}));
   cache.set(path, { t: Date.now(), v });
   return v;
@@ -253,14 +258,15 @@ async function trainChange(c, p, plans) {
 }
 
 async function search(p) {
-  const c = { n: 0, max: Math.floor(BUDGET * 0.4) };
+  const c = { n: 0, max: Math.floor(BUDGET * 0.4), deadline: Date.now() + MAX_SECONDS * 1000 };
   const plans = [];
   const notes = [];
   const phase = async (fn, label) => {
     try { await fn(c, p, plans); }
     catch (e) {
-      if (e.message !== 'BUDGET') throw e;
-      notes.push(label + ' stopped early to protect your free credits. Raise CALL_BUDGET, untick classes or reduce change stations to search deeper.');
+      if (e.message !== 'BUDGET' && e.message !== 'TIME') throw e;
+      const m = label + (e.message === 'TIME' ? ' stopped after ' + MAX_SECONDS + ' seconds to avoid a timeout. Try fewer classes.' : ' stopped early to protect your free credits. Raise CALL_BUDGET or untick classes to search deeper.');
+      if (!notes.includes(m)) notes.push(m);
     }
   };
   try {
