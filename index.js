@@ -69,10 +69,18 @@ const classesFor = (t, wanted) => {
   return f.length ? f : wanted;
 };
 
-const GAP = +process.env.CALL_GAP_MS || 400;
+const GAP = +process.env.CALL_GAP_MS || 600;
 const MAX_SECONDS = +process.env.MAX_SECONDS || 45;
 const LIMIT_MSG = 'API limit reached. Wait a few minutes and try again. If it keeps happening, check your remaining credits on irctc.dev.';
 let blocked = 0;
+const WINDOW_MAX = +process.env.WINDOW_MAX || 560;
+const stamps = [];
+function useWindow() {
+  const now = Date.now();
+  while (stamps.length && now - stamps[0] > 6e5) stamps.shift();
+  if (stamps.length >= WINDOW_MAX) throw new Error('Nearly all of the 600 requests allowed per 10 minutes are used. Wait a few minutes and try again.');
+  stamps.push(now);
+}
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 let chain = Promise.resolve();
 const slot = () => (chain = chain.then(() => sleep(GAP)));
@@ -87,6 +95,7 @@ async function api(c, path) {
   let r;
   for (let tries = 0; tries < 2; tries++) {
     await slot();
+    useWindow();
     r = await fetch(BASE + path, { headers: { 'x-api-key': KEY, accept: 'application/json' } });
     if (r.status !== 429) break;
     await sleep(1500 * (tries + 1));
