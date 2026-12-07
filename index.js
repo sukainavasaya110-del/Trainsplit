@@ -16,6 +16,7 @@ const MAX_PLANS = +process.env.MAX_PLANS || 2;
 
 const cache = new Map();
 const hits = new Map();
+const jobs = new Map();
 
 const KEYS = ['data', 'trains', 'stations', 'route', 'results', 'availability', 'availabilities', 'calendar', 'schedule', 'halts', 'stops'];
 const arr = d => Array.isArray(d) ? d : (d && typeof d === 'object' && KEYS.some(k => d[k])) ? arr(d[KEYS.find(k => d[k])]) : [];
@@ -103,7 +104,7 @@ async function api(c, path) {
   if (r.status === 401 || r.status === 403) throw new Error('The API key was rejected. Check IRCTC_API_KEY.');
   if (r.status === 429) { blocked = Date.now() + 6e4; throw new Error(LIMIT_MSG); }
   const v = await r.json().catch(() => ({}));
-  cache.set(path, { t: Date.now(), v });
+  if (r.ok) cache.set(path, { t: Date.now(), v });
   return v;
 }
 
@@ -220,11 +221,13 @@ async function singleTrain(c, p, plans) {
   }
 }
 
-// Phase 2: two trains via every change station, only pairs whose wait is inside min..max
+// Phase 2: two trains via change stations (your extra stations first), only pairs whose wait is inside min..max.
+// Each station is finished before the next, so the search stops as soon as it has enough routes.
 async function trainChange(c, p, plans) {
-  const cand = [];
   const hubs = [...new Set([...p.hubs, ...HUBS])].filter(h => h !== p.from && h !== p.to);
+  const day0 = { iso: p.iso, dmy: p.dmy };
   for (const h of hubs) {
+    if (plans.length >= MAX_PLANS) break;
     const l1 = await between(c, p.from, h, p.iso);
     if (!l1.length) continue;
     const t1s = l1.map(t => ({ t, tm: legTiming(t, 0) }));
@@ -235,6 +238,7 @@ async function trainChange(c, p, plans) {
       const day = addDays(p.iso, d);
       for (const t of await between(c, h, p.to, day.iso)) t2s.push({ t, day, tm: legTiming(t, d) });
     }
+    const cand = [];
     for (const a of t1s) for (const b of t2s) {
       if (tno(a.t) === tno(b.t)) continue;
       let layover = null, total = null;
@@ -243,26 +247,23 @@ async function trainChange(c, p, plans) {
         if (layover < p.minLay || layover > p.maxLay) continue;
         total = b.tm.arrAbs - a.tm.depAbs;
       }
-      cand.push({ h, a: a.t, b: b.t, bd: b.day, layover, total });
+      cand.push({ a: a.t, b: b.t, bd: b.day, layover, total });
     }
-  }
-  cand.sort((x, y) => (x.total ?? 1e9) - (y.total ?? 1e9) || (x.layover ?? 1e9) - (y.layover ?? 1e9));
-  const day0 = { iso: p.iso, dmy: p.dmy };
-  let found = 0;
-  for (const x of cand.slice(0, 12)) {
-    if (plans.length >= MAX_PLANS) break;
-    const v1 = await classAvail(c, tno(x.a), p.from, x.h, day0, classesFor(x.a, p.classes));
-    if (!v1.length) continue;
-    const v2 = await classAvail(c, tno(x.b), x.h, p.to, x.bd, classesFor(x.b, p.classes));
-    if (!v2.length) continue;
-    plans.push({
-      type: 'train-change', totalMins: x.total, layover: x.layover, hub: x.h,
-      legs: [
-        { train: tno(x.a), name: tname(x.a), from: p.from, to: x.h, dep: dep(x.a), arr: arrv(x.a), date: p.iso, avail: v1 },
-        { train: tno(x.b), name: tname(x.b), from: x.h, to: p.to, dep: dep(x.b), arr: arrv(x.b), date: x.bd.iso, avail: v2 }
-      ]
-    });
-    found++;
+    cand.sort((x, y) => (x.total ?? 1e9) - (y.total ?? 1e9) || (x.layover ?? 1e9) - (y.layover ?? 1e9));
+    for (const x of cand.slice(0, 4)) {
+      if (plans.length >= MAX_PLANS) break;
+      const v1 = await classAvail(c, tno(x.a), p.from, h, day0, classesFor(x.a, p.classes));
+      if (!v1.length) continue;
+      const v2 = await classAvail(c, tno(x.b), h, p.to, x.bd, classesFor(x.b, p.classes));
+      if (!v2.length) continue;
+      plans.push({
+        type: 'train-change', totalMins: x.total, layover: x.layover, hub: h,
+        legs: [
+          { train: tno(x.a), name: tname(x.a), from: p.from, to: h, dep: dep(x.a), arr: arrv(x.a), date: p.iso, avail: v1 },
+          { train: tno(x.b), name: tname(x.b), from: h, to: p.to, dep: dep(x.b), arr: arrv(x.b), date: x.bd.iso, avail: v2 }
+        ]
+      });
+    }
   }
 }
 
@@ -321,6 +322,9 @@ function chips(a){return (a||[]).map(function(x){return '<span class="chip">'+es
 var tm;['from','to'].forEach(function(id){$(id).addEventListener('input',function(e){clearTimeout(tm);var v=e.target.value;if(v.length<3)return;
  tm=setTimeout(function(){fetch('/api/stations?q='+encodeURIComponent(v)).then(function(r){return r.json()}).then(function(r){
   $('st').innerHTML=(r||[]).map(function(s){return '<option value="'+esc(s.stationCode||s.code)+'">'+esc(s.stationName||s.name)+'</option>'}).join('')}).catch(function(){})},350)})});
+function startSearch(q){return fetch('/api/search?'+q).then(function(r){return r.json()}).then(function(s){
+ if(!s.id)return s;
+ return new Promise(function(ok){(function poll(){fetch('/api/job?id='+s.id).then(function(r){return r.json()}).then(function(j){if(j.done)ok(j);else setTimeout(poll,3000)}).catch(function(){setTimeout(poll,4000)})})()})})}
 var LAB={'direct':'Direct ticket','seat-change':'Same train, split tickets','train-change':'Change trains'};
 function leg(l){return '<div class="leg"><b>'+esc(l.train)+' '+esc(l.name)+'</b><br>Ticket: '+esc(l.from)+' to '+esc(l.to)+'<br><small>'+esc(l.dep)+(l.arr?' to '+esc(l.arr):'')+(l.date?' (leaves '+esc(l.date)+')':'')+'</small><div>'+chips(l.avail)+'</div></div>'}
 $('f').addEventListener('submit',function(e){e.preventDefault();
@@ -329,7 +333,7 @@ $('f').addEventListener('submit',function(e){e.preventDefault();
  var d=$('date').value.split('-');
  $('out').innerHTML='<div class="msg">Searching all splits, trains and classes. This can take a minute or two.</div>';
  var q=new URLSearchParams({from:$('from').value.trim(),to:$('to').value.trim(),iso:$('date').value,dmy:d[2]+'-'+d[1]+'-'+d[0],classes:cls,minLay:$('minLay').value,maxLay:$('maxLay').value,hubs:$('hubs').value});
- fetch('/api/search?'+q).then(function(r){return r.json()}).then(function(r){
+ startSearch(q).then(function(r){
   if(!r.plans){$('out').innerHTML='<div class="msg">'+esc(r.error||'Something went wrong.')+'</div>';return}
   var h=r.plans.length?r.plans.map(function(p){
    var sub=(p.totalMins?'Total '+hm(p.totalMins):'')+(p.type==='train-change'&&p.layover!=null?' | wait '+hm(p.layover)+' at '+esc(p.hub):'')+(p.legs.length>1&&p.type==='seat-change'?' | '+p.legs.length+' tickets':'');
@@ -362,8 +366,16 @@ http.createServer(async (req, res) => {
       if (!/^[A-Z]{1,5}$/.test(p.from) || !/^[A-Z]{1,5}$/.test(p.to) || !/^\d{4}-\d{2}-\d{2}$/.test(p.iso) || !/^\d{2}-\d{2}-\d{4}$/.test(p.dmy)) {
         return send(res, { error: 'Enter valid station codes and a date.' }, 400);
       }
-      return send(res, await search(p));
+      const id = Math.random().toString(36).slice(2);
+      jobs.set(id, { done: false });
+      console.log('search start', p.from, p.to, p.iso, p.classes.join('/'));
+      search(p)
+        .then(x => { jobs.set(id, { done: true, ...x }); console.log('search done', x.plans.length + ' plans', x.calls + ' calls', x.note || ''); })
+        .catch(e => { console.error('search failed', e); jobs.set(id, { done: true, error: String(e.message || e) }); });
+      setTimeout(() => jobs.delete(id), 6e5);
+      return send(res, { id });
     }
+    if (u.pathname === '/api/job') return send(res, jobs.get(q.id) || { done: true, error: 'Search was lost. Please search again.' });
     if (u.pathname === '/api/stations') {
       return send(res, arr(await api({ n: 0, max: 5 }, '/api/v1/trains/stations?q=' + encodeURIComponent(q.q || ''))));
     }
