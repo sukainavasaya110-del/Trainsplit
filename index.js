@@ -17,6 +17,7 @@ const MAX_PLANS = +process.env.MAX_PLANS || 2;
 const cache = new Map();
 const hits = new Map();
 const jobs = new Map();
+const selfHits = [];
 
 const KEYS = ['data', 'trains', 'stations', 'route', 'results', 'availability', 'availabilities', 'calendar', 'schedule', 'halts', 'stops'];
 const arr = d => Array.isArray(d) ? d : (d && typeof d === 'object' && KEYS.some(k => d[k])) ? arr(d[KEYS.find(k => d[k])]) : [];
@@ -305,7 +306,7 @@ button{grid-column:1/-1;background:var(--blue);color:#fff;border:0;font-weight:7
 .chip{display:inline-block;background:#e6f4ea;color:#17692c;border-radius:6px;padding:2px 8px;margin:3px 4px 0 0;font-size:13px;font-weight:700}
 .wait{background:#fff7d6;border:1px solid #e8cf63;border-radius:8px;padding:6px 10px;margin:8px 0;font-size:14px;font-weight:600}
 .msg{padding:12px;background:#fff7d6;border:1px solid #e8cf63;border-radius:8px;margin-bottom:10px}@media(max-width:480px){form{grid-template-columns:1fr}}</style></head><body>
-<header><h1>Train Split</h1><p>All classes, all seat-change cuts and train changes with waiting time checked. (version 3)</p></header>
+<header><h1>Train Split</h1><p>All classes, all seat-change cuts and train changes with waiting time checked. (version 4)</p></header>
 <main><form id="f"><div><label for="from">From (station code)</label><input id="from" list="st" placeholder="BVC" autocomplete="off" required></div>
 <div><label for="to">To (station code)</label><input id="to" list="st" placeholder="BCT" autocomplete="off" required></div>
 <div class="full"><label for="date">Journey date</label><input id="date" type="date" required></div>
@@ -314,7 +315,7 @@ button{grid-column:1/-1;background:var(--blue);color:#fff;border:0;font-weight:7
 <div class="full cl" id="cl"><label style="display:block">Classes to check (fewer classes use fewer credits)</label>
 <label><input type="checkbox" value="SL" checked>SL</label><label><input type="checkbox" value="3A" checked>3A</label><label><input type="checkbox" value="2A" checked>2A</label><label><input type="checkbox" value="1A" checked>1A</label><label><input type="checkbox" value="3E" checked>3E</label><label><input type="checkbox" value="CC" checked>CC</label><label><input type="checkbox" value="2S" checked>2S</label><label><input type="checkbox" value="EC">EC</label></div>
 <div class="full"><label for="hubs">Extra change stations (optional, codes with commas)</label><input id="hubs" placeholder="RTM, KOTA"></div>
-<datalist id="st"></datalist><button>Find all routes</button></form><div id="out"></div></main>
+<datalist id="st"></datalist><button>Find all routes</button><button type="button" id="tst" style="background:#fff;color:#1b2b6b;border:2px solid #1b2b6b">Test connection (4 requests)</button></form><div id="out"></div></main>
 <script>
 var $=function(i){return document.getElementById(i)};$('date').min=new Date().toISOString().slice(0,10);
 function esc(s){return String(s==null?'':s).replace(/[&<>"]/g,function(c){return{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]})}
@@ -326,6 +327,12 @@ var tm;['from','to'].forEach(function(id){$(id).addEventListener('input',functio
 function startSearch(q){return fetch('/api/search?'+q).then(function(r){return r.json()}).then(function(s){
  if(!s.id)return s;
  return new Promise(function(ok){(function poll(){fetch('/api/job?id='+s.id).then(function(r){return r.json()}).then(function(j){if(j.done)ok(j);else setTimeout(poll,3000)}).catch(function(){setTimeout(poll,4000)})})()})})}
+$('tst').addEventListener('click',function(){var d=$('date').value;if(!d){$('out').innerHTML='<div class="msg">Choose the date first.</div>';return}var p=d.split('-');
+ $('out').innerHTML='<div class="msg">Testing 4 steps...</div>';
+ var q=new URLSearchParams({from:$('from').value.trim(),to:$('to').value.trim(),iso:d,dmy:p[2]+'-'+p[1]+'-'+p[0]});
+ fetch('/api/selftest?'+q).then(function(r){return r.json()}).then(function(r){
+  $('out').innerHTML=r.steps.map(function(s){return '<div class="msg"><b>'+(s.ok?'OK: ':'FAILED: ')+esc(s.name)+'</b><br><small style="word-break:break-all">'+esc(s.info)+'</small></div>'}).join('')+'<p><small>Requests used: '+r.calls+'</small></p>'
+ }).catch(function(){$('out').innerHTML='<div class="msg">Could not reach the server.</div>'})});
 var LAB={'direct':'Direct ticket','seat-change':'Same train, split tickets','train-change':'Change trains'};
 function leg(l){return '<div class="leg"><b>'+esc(l.train)+' '+esc(l.name)+'</b><br>Ticket: '+esc(l.from)+' to '+esc(l.to)+'<br><small>'+esc(l.dep)+(l.arr?' to '+esc(l.arr):'')+(l.date?' (leaves '+esc(l.date)+')':'')+'</small><div>'+chips(l.avail)+'</div></div>'}
 $('f').addEventListener('submit',function(e){e.preventDefault();
@@ -375,6 +382,37 @@ http.createServer(async (req, res) => {
         .catch(e => { console.error('search failed', e); jobs.set(id, { done: true, error: String(e.message || e) }); });
       setTimeout(() => jobs.delete(id), 6e5);
       return send(res, { id });
+    }
+    if (u.pathname === '/api/selftest') {
+      while (selfHits.length && Date.now() - selfHits[0] > 36e5) selfHits.shift();
+      const f = (q.from || '').toUpperCase(), t = (q.to || '').toUpperCase();
+      const bad = selfHits.length >= 20 ? 'Too many tests this hour. Try later.' : (!/^[A-Z]{1,5}$/.test(f) || !/^[A-Z]{1,5}$/.test(t) || !/^\d{4}-\d{2}-\d{2}$/.test(q.iso || '') || !/^\d{2}-\d{2}-\d{4}$/.test(q.dmy || '')) ? 'Enter station codes and a date first.' : '';
+      if (bad) return send(res, { steps: [{ name: 'Input', ok: false, info: bad }], calls: 0 });
+      selfHits.push(Date.now());
+      const c = { n: 0, max: 6 }, steps = [];
+      const step = async (name, fn) => { try { steps.push({ name, ok: true, info: await fn() }); } catch (e) { steps.push({ name, ok: false, info: String(e.message || e) }); throw e; } };
+      let first;
+      try {
+        await step('1. Key is set on the server', async () => { if (!KEY) throw new Error('IRCTC_API_KEY is missing in Render Environment.'); return 'yes'; });
+        await step('2. Train search ' + f + ' to ' + t, async () => {
+          const l = await between(c, f, t, q.iso);
+          if (!l.length) throw new Error('0 trains came back. First 300 characters of the answer: ' + JSON.stringify(await api(c, `/api/v1/trains/search?from=${f}&to=${t}&date=${q.iso}`)).slice(0, 300));
+          first = l[0];
+          return l.length + ' trains. First read as: number ' + tno(first) + ', name ' + tname(first) + ', leaves ' + dep(first) + ', arrives ' + arrv(first) + '. Raw: ' + JSON.stringify(first).slice(0, 300);
+        });
+        await step('3. Route of train ' + tno(first), async () => {
+          const st = await routeStops(c, tno(first));
+          if (!st.length) throw new Error('0 stops could be read');
+          return st.length + ' stops: ' + st.slice(0, 12).map(x => x.code).join(', ');
+        });
+        await step('4. Seats for SL', async () => {
+          const path = `/api/v1/trains/${encodeURIComponent(tno(first))}/availability?from=${encodeURIComponent(f)}&to=${encodeURIComponent(t)}&date=${encodeURIComponent(q.dmy)}&class=SL&quota=GN`;
+          const raw = await api(c, path);
+          const rd = await avSingleQuota(c, tno(first), f, t, { iso: q.iso, dmy: q.dmy, cls: 'SL' }, 'GN');
+          return 'Raw: ' + JSON.stringify(raw).slice(0, 400) + ' | App read it as: ' + JSON.stringify(rd);
+        });
+      } catch (e) { /* the failed step is already listed */ }
+      return send(res, { steps, calls: c.n });
     }
     if (u.pathname === '/api/job') return send(res, jobs.get(q.id) || { done: true, error: 'Search was lost. Please search again.' });
     if (u.pathname === '/api/stations') {
