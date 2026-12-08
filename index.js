@@ -1,4 +1,4 @@
-// Train Split v2 - all classes, all seat-change cuts, train changes with layover check. Run: node index.js
+Train Split v2 - all classes, all seat-change cuts, train changes with layover check. Run: node index.js
 import http from 'node:http';
 
 const KEY = process.env.IRCTC_API_KEY;
@@ -450,4 +450,4 @@ http.createServer(async (req, res) => {
   } catch (e) {
     send(res, { error: String(e.message || e) }, 500);
   }
-}).listen(+process.env.PORT || 3000, '0.0.0.0', () => console.log('Running on port ' + (process.env.PORT || 3000)));
+}).listen(+process.env.PORT || 3000, '0.0
