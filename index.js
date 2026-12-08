@@ -103,7 +103,12 @@ async function api(c, path) {
   }
   if (r.status === 401 || r.status === 403) throw new Error('The API key was rejected. Check IRCTC_API_KEY.');
   if (r.status === 402) throw new Error('Your irctc.dev credits are finished. Add credits on the irctc.dev dashboard.');
-  if (r.status === 429) { blocked = Date.now() + 6e4; throw new Error(LIMIT_MSG); }
+  if (r.status === 429) {
+    blocked = Date.now() + 6e4;
+    const hd = [...r.headers].filter(([k]) => /limit|retry|remaining|reset/i.test(k)).map(([k, x]) => k + '=' + x).join(' ');
+    const body = (await r.text().catch(() => '')).slice(0, 200);
+    throw new Error(LIMIT_MSG + ' [irctc.dev said: ' + body + ' ' + hd + ']');
+  }
   const v = await r.json().catch(() => ({}));
   if (r.ok && !(Array.isArray(v.data) && !v.data.length)) cache.set(path, { t: Date.now(), v });
   return v;
@@ -389,6 +394,7 @@ http.createServer(async (req, res) => {
       const bad = selfHits.length >= 20 ? 'Too many tests this hour. Try later.' : (!/^[A-Z]{1,5}$/.test(f) || !/^[A-Z]{1,5}$/.test(t) || !/^\d{4}-\d{2}-\d{2}$/.test(q.iso || '') || !/^\d{2}-\d{2}-\d{4}$/.test(q.dmy || '')) ? 'Enter station codes and a date first.' : '';
       if (bad) return send(res, { steps: [{ name: 'Input', ok: false, info: bad }], calls: 0 });
       selfHits.push(Date.now());
+      blocked = 0;
       const c = { n: 0, max: 8 }, steps = [];
       const step = async (name, fn) => { try { steps.push({ name, ok: true, info: await fn() }); } catch (e) { steps.push({ name, ok: false, info: String(e.message || e) }); throw e; } };
       let first, ff = f, tt = t;
