@@ -105,7 +105,7 @@ async function api(c, path) {
   if (r.status === 402) throw new Error('Your irctc.dev credits are finished. Add credits on the irctc.dev dashboard.');
   if (r.status === 429) { blocked = Date.now() + 6e4; throw new Error(LIMIT_MSG); }
   const v = await r.json().catch(() => ({}));
-  if (r.ok) cache.set(path, { t: Date.now(), v });
+  if (r.ok && !(Array.isArray(v.data) && !v.data.length)) cache.set(path, { t: Date.now(), v });
   return v;
 }
 
@@ -315,7 +315,7 @@ button{grid-column:1/-1;background:var(--blue);color:#fff;border:0;font-weight:7
 <div class="full cl" id="cl"><label style="display:block">Classes to check (fewer classes use fewer credits)</label>
 <label><input type="checkbox" value="SL" checked>SL</label><label><input type="checkbox" value="3A" checked>3A</label><label><input type="checkbox" value="2A" checked>2A</label><label><input type="checkbox" value="1A" checked>1A</label><label><input type="checkbox" value="3E" checked>3E</label><label><input type="checkbox" value="CC" checked>CC</label><label><input type="checkbox" value="2S" checked>2S</label><label><input type="checkbox" value="EC">EC</label></div>
 <div class="full"><label for="hubs">Extra change stations (optional, codes with commas)</label><input id="hubs" placeholder="RTM, KOTA"></div>
-<datalist id="st"></datalist><button>Find all routes</button><button type="button" id="tst" style="background:#fff;color:#1b2b6b;border:2px solid #1b2b6b">Test connection (4 requests)</button></form><div id="out"></div></main>
+<datalist id="st"></datalist><button>Find all routes</button><button type="button" id="tst" style="background:#fff;color:#1b2b6b;border:2px solid #1b2b6b">Test connection (about 5 requests)</button></form><div id="out"></div></main>
 <script>
 var $=function(i){return document.getElementById(i)};$('date').min=new Date().toISOString().slice(0,10);
 function esc(s){return String(s==null?'':s).replace(/[&<>"]/g,function(c){return{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]})}
@@ -328,7 +328,7 @@ function startSearch(q){return fetch('/api/search?'+q).then(function(r){return r
  if(!s.id)return s;
  return new Promise(function(ok){(function poll(){fetch('/api/job?id='+s.id).then(function(r){return r.json()}).then(function(j){if(j.done)ok(j);else setTimeout(poll,3000)}).catch(function(){setTimeout(poll,4000)})})()})})}
 $('tst').addEventListener('click',function(){var d=$('date').value;if(!d){$('out').innerHTML='<div class="msg">Choose the date first.</div>';return}var p=d.split('-');
- $('out').innerHTML='<div class="msg">Testing 4 steps...</div>';
+ $('out').innerHTML='<div class="msg">Testing...</div>';
  var q=new URLSearchParams({from:$('from').value.trim(),to:$('to').value.trim(),iso:d,dmy:p[2]+'-'+p[1]+'-'+p[0]});
  fetch('/api/selftest?'+q).then(function(r){return r.json()}).then(function(r){
   $('out').innerHTML=r.steps.map(function(s){return '<div class="msg"><b>'+(s.ok?'OK: ':'FAILED: ')+esc(s.name)+'</b><br><small style="word-break:break-all">'+esc(s.info)+'</small></div>'}).join('')+'<p><small>Requests used: '+r.calls+'</small></p>'
@@ -389,26 +389,32 @@ http.createServer(async (req, res) => {
       const bad = selfHits.length >= 20 ? 'Too many tests this hour. Try later.' : (!/^[A-Z]{1,5}$/.test(f) || !/^[A-Z]{1,5}$/.test(t) || !/^\d{4}-\d{2}-\d{2}$/.test(q.iso || '') || !/^\d{2}-\d{2}-\d{4}$/.test(q.dmy || '')) ? 'Enter station codes and a date first.' : '';
       if (bad) return send(res, { steps: [{ name: 'Input', ok: false, info: bad }], calls: 0 });
       selfHits.push(Date.now());
-      const c = { n: 0, max: 6 }, steps = [];
+      const c = { n: 0, max: 8 }, steps = [];
       const step = async (name, fn) => { try { steps.push({ name, ok: true, info: await fn() }); } catch (e) { steps.push({ name, ok: false, info: String(e.message || e) }); throw e; } };
-      let first;
+      let first, ff = f, tt = t;
+      const lookup = (a, b) => `/api/v1/trains/search?from=${encodeURIComponent(a)}&to=${encodeURIComponent(b)}&date=${encodeURIComponent(q.iso)}`;
+      const read = x => 'number ' + tno(x) + ', name ' + tname(x) + ', leaves ' + dep(x) + ', arrives ' + arrv(x);
       try {
         await step('1. Key is set on the server', async () => { if (!KEY) throw new Error('IRCTC_API_KEY is missing in Render Environment.'); return 'yes'; });
-        await step('2. Train search ' + f + ' to ' + t, async () => {
+        await step('2. Direct trains ' + f + ' to ' + t, async () => {
           const l = await between(c, f, t, q.iso);
-          if (!l.length) throw new Error('0 trains came back. First 300 characters of the answer: ' + JSON.stringify(await api(c, `/api/v1/trains/search?from=${f}&to=${t}&date=${q.iso}`)).slice(0, 300));
-          first = l[0];
-          return l.length + ' trains. First read as: number ' + tno(first) + ', name ' + tname(first) + ', leaves ' + dep(first) + ', arrives ' + arrv(first) + '. Raw: ' + JSON.stringify(first).slice(0, 300);
+          if (l.length) { first = l[0]; return l.length + ' direct trains. First read as: ' + read(first); }
+          return '0 direct trains. This can be normal, the app then looks for train changes. Answer was: ' + JSON.stringify(await api(c, lookup(f, t))).slice(0, 200);
         });
-        await step('3. Route of train ' + tno(first), async () => {
+        if (!first) await step('3. Control search NDLS to MMCT (always has trains)', async () => {
+          const l = await between(c, 'NDLS', 'MMCT', q.iso);
+          if (!l.length) throw new Error('0 trains, so irctc.dev gives nothing for this date. Answer: ' + JSON.stringify(await api(c, lookup('NDLS', 'MMCT'))).slice(0, 250));
+          first = l[0]; ff = 'NDLS'; tt = 'MMCT';
+          return l.length + ' trains. First read as: ' + read(first) + '. Raw: ' + JSON.stringify(first).slice(0, 250);
+        });
+        await step('4. Route of train ' + tno(first), async () => {
           const st = await routeStops(c, tno(first));
           if (!st.length) throw new Error('0 stops could be read');
           return st.length + ' stops: ' + st.slice(0, 12).map(x => x.code).join(', ');
         });
-        await step('4. Seats for SL', async () => {
-          const path = `/api/v1/trains/${encodeURIComponent(tno(first))}/availability?from=${encodeURIComponent(f)}&to=${encodeURIComponent(t)}&date=${encodeURIComponent(q.dmy)}&class=SL&quota=GN`;
-          const raw = await api(c, path);
-          const rd = await avSingleQuota(c, tno(first), f, t, { iso: q.iso, dmy: q.dmy, cls: 'SL' }, 'GN');
+        await step('5. Seats for SL, ' + ff + ' to ' + tt, async () => {
+          const raw = await api(c, `/api/v1/trains/${encodeURIComponent(tno(first))}/availability?from=${encodeURIComponent(ff)}&to=${encodeURIComponent(tt)}&date=${encodeURIComponent(q.dmy)}&class=SL&quota=GN`);
+          const rd = await avSingleQuota(c, tno(first), ff, tt, { iso: q.iso, dmy: q.dmy, cls: 'SL' }, 'GN');
           return 'Raw: ' + JSON.stringify(raw).slice(0, 400) + ' | App read it as: ' + JSON.stringify(rd);
         });
       } catch (e) { /* the failed step is already listed */ }
