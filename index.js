@@ -5,8 +5,8 @@ const KEY = process.env.IRCTC_API_KEY;
 const BASE = 'https://api.irctc.dev';
 const BUDGET = +process.env.CALL_BUDGET || 250;
 const list = (v, d) => (v || d).split(',').map(s => s.trim().toUpperCase()).filter(Boolean);
-const QUOTAS = list(process.env.QUOTAS, 'GN,RLGN,PQWL');
-const SPLIT_QUOTAS = list(process.env.SPLIT_QUOTAS, 'GN,RLGN');
+const QUOTAS = list(process.env.QUOTAS, 'GN');
+const SPLIT_QUOTAS = list(process.env.SPLIT_QUOTAS, 'GN');
 const HUBS = list(process.env.HUBS, 'ADI,BRC,ST,NDLS,BPL,NGP,KYN,PUNE,JP,RTM,BVI,MMCT');
 const ALL_CLASSES = ['SL', '3A', '2A', '1A', '3E', 'CC', '2S', 'EC'];
 const DEFAULT_CLASSES = ['SL', '3A', '2A', '1A', '3E', 'CC', '2S'];
@@ -71,9 +71,15 @@ async function trainClasses(c, no, a, b, wanted) {
 }
 
 const GAP = +process.env.CALL_GAP_MS || 600;
-const MAX_SECONDS = +process.env.MAX_SECONDS || 45;
+const MAX_SECONDS = +process.env.MAX_SECONDS || 170;
 const LIMIT_MSG = 'API limit reached. Wait a few minutes and try again. If it keeps happening, check your remaining credits on irctc.dev.';
 let blocked = 0;
+// irctc.dev allows only 10 live seat checks per minute on the free plan (30 on Pro)
+const LIVE_PER_MIN = +process.env.LIVE_PER_MIN || 10;
+const LIVE_GAP = Math.ceil(60000 / LIVE_PER_MIN) + 300;
+const MAX_LIVE = +process.env.MAX_LIVE || 15;
+let liveNext = 0;
+const liveSlot = () => { const w = Math.max(0, liveNext - Date.now()); liveNext = Math.max(Date.now(), liveNext) + LIVE_GAP; return sleep(w); };
 const WINDOW_MAX = +process.env.WINDOW_MAX || 560;
 const stamps = [];
 function useWindow() {
@@ -92,19 +98,23 @@ async function api(c, path) {
   if (!KEY) throw new Error('The server has no IRCTC_API_KEY yet. Add it in Environment.');
   if (Date.now() < blocked) throw new Error(LIMIT_MSG);
   if (Date.now() > c.deadline) throw new Error('TIME');
+  const live = path.includes('/availability');
+  if (live && ++c.live > c.maxLive) throw new Error('LIVE');
   if (++c.n > c.max) throw new Error('BUDGET');
   let r;
   for (let tries = 0; tries < 2; tries++) {
-    await slot();
+    await (live ? liveSlot() : slot());
     useWindow();
     r = await fetch(BASE + path, { headers: { 'x-api-key': KEY, accept: 'application/json' } });
     if (r.status !== 429) break;
-    await sleep(1500 * (tries + 1));
+    const ra = Math.min(+r.headers.get('retry-after') || 5, 40);
+    if (live) liveNext = Math.max(liveNext, Date.now() + ra * 1000 + 300);
+    else await sleep(1500 * (tries + 1));
   }
   if (r.status === 401 || r.status === 403) throw new Error('The API key was rejected. Check IRCTC_API_KEY.');
   if (r.status === 402) throw new Error('Your irctc.dev credits are finished. Add credits on the irctc.dev dashboard.');
   if (r.status === 429) {
-    blocked = Date.now() + 6e4;
+    if (!live) blocked = Date.now() + 6e4;
     const hd = [...r.headers].filter(([k]) => /limit|retry|remaining|reset/i.test(k)).map(([k, x]) => k + '=' + x).join(' ');
     const body = (await r.text().catch(() => '')).slice(0, 200);
     throw new Error(LIMIT_MSG + ' [irctc.dev said: ' + body + ' ' + hd + ']');
@@ -183,7 +193,7 @@ async function seatChange(c, no, stops, i, j, p) {
     let best;
     const whole = await av(c, no, stops[k].code, stops[j].code, p, QUOTAS);
     if (whole.ok) best = { e: j, a: whole };
-    else if (j - k > 1) {
+    else if (p.cuts && j - k > 1) {
       const first = await av(c, no, stops[k].code, stops[k + 1].code, p, SPLIT_QUOTAS);
       if (!first.ok) return null;
       best = { e: k + 1, a: first };
@@ -275,24 +285,24 @@ async function trainChange(c, p, plans) {
 }
 
 async function search(p) {
-  const c = { n: 0, max: Math.floor(BUDGET * 0.4), deadline: Date.now() + MAX_SECONDS * 1000 };
+  const c = { n: 0, live: 0, maxLive: MAX_LIVE, max: Math.floor(BUDGET * 0.4), deadline: Date.now() + MAX_SECONDS * 1000 };
   const plans = [];
   const notes = [];
   const phase = async (fn, label) => {
     try { await fn(c, p, plans); }
     catch (e) {
-      if (e.message !== 'BUDGET' && e.message !== 'TIME') throw e;
-      const m = label + (e.message === 'TIME' ? ' stopped after ' + MAX_SECONDS + ' seconds to avoid a timeout. Try fewer classes.' : ' stopped early to protect your free credits. Raise CALL_BUDGET or untick classes to search deeper.');
+      if (!['BUDGET', 'TIME', 'LIVE'].includes(e.message)) throw e;
+      const m = label + (e.message === 'LIVE' ? ' stopped after ' + MAX_LIVE + ' live seat checks, because the free plan allows only 10 per minute. Tick fewer classes or turn off one search type.' : e.message === 'TIME' ? ' stopped after ' + MAX_SECONDS + ' seconds. Try fewer classes.' : ' stopped early to protect your free credits. Raise CALL_BUDGET or untick classes to search deeper.');
       if (!notes.includes(m)) notes.push(m);
     }
   };
   try {
     await phase(singleTrain, 'Same-train search');
     c.max = BUDGET;
-    if (plans.length < MAX_PLANS) await phase(trainChange, 'Train-change search');
+    if (p.changes && plans.length < MAX_PLANS && c.live < c.maxLive) await phase(trainChange, 'Train-change search');
   } catch (e) { notes.push(e.message); }
   plans.sort((x, y) => (x.totalMins ?? 1e9) - (y.totalMins ?? 1e9) || x.legs.length - y.legs.length);
-  return { plans: plans.slice(0, MAX_PLANS), calls: c.n, note: notes.join(' ') };
+  return { plans: plans.slice(0, MAX_PLANS), calls: c.n, live: c.live, note: notes.join(' ') };
 }
 
 const send = (r, o, s = 200) => {
@@ -319,6 +329,7 @@ button{grid-column:1/-1;background:var(--blue);color:#fff;border:0;font-weight:7
 <div><label for="maxLay">Maximum wait</label><select id="maxLay"><option value="180">3 hours</option><option value="360" selected>6 hours</option><option value="720">12 hours</option><option value="1440">24 hours</option></select></div>
 <div class="full cl" id="cl"><label style="display:block">Classes to check (fewer classes use fewer credits)</label>
 <label><input type="checkbox" value="SL" checked>SL</label><label><input type="checkbox" value="3A" checked>3A</label><label><input type="checkbox" value="2A" checked>2A</label><label><input type="checkbox" value="1A" checked>1A</label><label><input type="checkbox" value="3E" checked>3E</label><label><input type="checkbox" value="CC" checked>CC</label><label><input type="checkbox" value="2S" checked>2S</label><label><input type="checkbox" value="EC">EC</label></div>
+<div class="full cl"><label><input type="checkbox" id="cuts" checked>Look for seat-change cuts on the same train</label><label><input type="checkbox" id="chg" checked>Look for train changes</label><small>The free plan allows only 10 live seat checks per minute, so a search can take 1 to 3 minutes.</small></div>
 <div class="full"><label for="hubs">Extra change stations (optional, codes with commas)</label><input id="hubs" placeholder="RTM, KOTA"></div>
 <datalist id="st"></datalist><button>Find all routes</button><button type="button" id="tst" style="background:#fff;color:#1b2b6b;border:2px solid #1b2b6b">Test connection (about 5 requests)</button></form><div id="out"></div></main>
 <script>
@@ -344,8 +355,8 @@ $('f').addEventListener('submit',function(e){e.preventDefault();
  var cls=[].map.call(document.querySelectorAll('#cl input:checked'),function(x){return x.value}).join(',');
  if(!cls){$('out').innerHTML='<div class="msg">Tick at least one class.</div>';return}
  var d=$('date').value.split('-');
- $('out').innerHTML='<div class="msg">Searching all splits, trains and classes. This can take a minute or two.</div>';
- var q=new URLSearchParams({from:$('from').value.trim(),to:$('to').value.trim(),iso:$('date').value,dmy:d[2]+'-'+d[1]+'-'+d[0],classes:cls,minLay:$('minLay').value,maxLay:$('maxLay').value,hubs:$('hubs').value});
+ $('out').innerHTML='<div class="msg">Searching all splits, trains and classes. The free plan allows 10 live seat checks per minute, so please wait 1 to 3 minutes.</div>';
+ var q=new URLSearchParams({from:$('from').value.trim(),to:$('to').value.trim(),iso:$('date').value,dmy:d[2]+'-'+d[1]+'-'+d[0],classes:cls,minLay:$('minLay').value,maxLay:$('maxLay').value,hubs:$('hubs').value,cuts:$('cuts').checked?'1':'0',changes:$('chg').checked?'1':'0'});
  startSearch(q).then(function(r){
   if(!r.plans){$('out').innerHTML='<div class="msg">'+esc(r.error||'Something went wrong.')+'</div>';return}
   var h=r.plans.length?r.plans.map(function(p){
@@ -353,7 +364,7 @@ $('f').addEventListener('submit',function(e){e.preventDefault();
    var body=p.legs.map(function(l,n){return leg(l)+(p.type==='train-change'&&n===0?'<div class="wait">Change at '+esc(p.hub)+(p.layover!=null?': wait '+hm(p.layover):': check the timings yourself')+'</div>':'')}).join('');
    return '<div class="ticket"><h3>'+LAB[p.type]+'</h3><div class="sub">'+sub+'</div>'+body+
    (p.type==='seat-change'?'<div class="msg">Book each ticket separately; you may need to shift seats at the change station.</div>':'')+'</div>'}).join(''):(r.note?'':'<div class="msg">No route with free seats found. Try another date, wider waiting time or more classes.</div>');
-  if(r.note)h+='<div class="msg">'+esc(r.note)+'</div>';$('out').innerHTML=h+'<p><small>'+r.calls+' live lookups used.</small></p>'
+  if(r.note)h+='<div class="msg">'+esc(r.note)+'</div>';$('out').innerHTML=h+'<p><small>'+r.calls+' lookups used, '+(r.live||0)+' of them live seat checks.</small></p>'
  }).catch(function(){$('out').innerHTML='<div class="msg">Could not reach the server.</div>'})});
 </script></body></html>`;
 
@@ -372,6 +383,7 @@ http.createServer(async (req, res) => {
         classes: list(q.classes, '').filter(x => ALL_CLASSES.includes(x)),
         minLay: Math.min(Math.max(+q.minLay || 45, 0), 600),
         maxLay: Math.min(Math.max(+q.maxLay || 360, 60), 1440),
+        cuts: q.cuts !== '0', changes: q.changes !== '0',
         hubs: list(q.hubs, '').filter(x => /^[A-Z]{1,5}$/.test(x)).slice(0, 8)
       };
       if (!p.classes.length) p.classes = DEFAULT_CLASSES;
@@ -395,7 +407,7 @@ http.createServer(async (req, res) => {
       if (bad) return send(res, { steps: [{ name: 'Input', ok: false, info: bad }], calls: 0 });
       selfHits.push(Date.now());
       blocked = 0;
-      const c = { n: 0, max: 8 }, steps = [];
+      const c = { n: 0, live: 0, maxLive: 3, max: 8 }, steps = [];
       const step = async (name, fn) => { try { steps.push({ name, ok: true, info: await fn() }); } catch (e) { steps.push({ name, ok: false, info: String(e.message || e) }); throw e; } };
       let first, ff = f, tt = t;
       const lookup = (a, b) => `/api/v1/trains/search?from=${encodeURIComponent(a)}&to=${encodeURIComponent(b)}&date=${encodeURIComponent(q.iso)}`;
