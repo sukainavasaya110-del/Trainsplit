@@ -323,6 +323,20 @@ async function handleFindRoutes(body) {
     arr: t.arrivalTime || t.arrival_time || t.toTime || ""
   }));
 
+  // DEBUG: if no trains were found, show the raw API reply on the page
+  if (!trains.length) {
+    return {
+      status: 200,
+      payload: {
+        lookupsUsed: budget.used,
+        warning: "RAW API REPLY: " + JSON.stringify(searchRes.data).slice(0, 600),
+        direct: [],
+        splits: [],
+        connecting: []
+      }
+    };
+  }
+
   const hubCandidates = new Set();
 
   for (const train of trains) {
@@ -481,7 +495,7 @@ const HTML_PAGE = `<!doctype html>
     label { display: block; font-size: 13px; margin: 10px 0 4px; color: #333; }
     input, select, textarea, button { width: 100%; padding: 12px; font-size: 16px; border-radius: 8px; border: 1px solid #ccc; box-sizing: border-box; }
     button { background: #142864; color: #fff; font-weight: 600; border: none; margin-top: 16px; cursor: pointer; }
-    .warn { background: #fff6d6; border: 1px solid #e6c86e; padding: 12px; border-radius: 8px; margin: 12px 16px; }
+    .warn { background: #fff6d6; border: 1px solid #e6c86e; padding: 12px; border-radius: 8px; margin: 12px 16px; word-break: break-word; }
     .item { border-left: 4px solid #142864; padding-left: 10px; margin: 12px 0; }
     details { margin-top: 14px; font-size: 14px; }
   </style>
@@ -539,7 +553,7 @@ const HTML_PAGE = `<!doctype html>
         let html = "";
         if (data.warning) html += '<div class="warn">' + data.warning + '</div>';
         const total = data.direct.length + data.splits.length + data.connecting.length;
-        if (!total) html += '<div class="warn">No trains or combinations returned for this search.</div>';
+        if (!total && !data.warning) html += '<div class="warn">No trains or combinations returned for this search.</div>';
         if (data.direct.length) {
           html += '<div class="card"><h3>Direct Trains Found</h3>' + data.direct.map(d =>
             '<div class="item"><b>' + d.trainNo + ' ' + d.trainName + '</b><br>' + d.from + ' (' + d.dep + ') &rarr; ' + d.to + ' (' + d.arr + ')<br>Status: ' + d.status + ' [' + d.quota + ']</div>'
@@ -574,6 +588,28 @@ const server = http.createServer(async (req, res) => {
   if (req.method === "GET" && (req.url === "/" || req.url.startsWith("/?"))) {
     res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
     return res.end(HTML_PAGE);
+  }
+
+  if (req.method === "GET" && req.url === "/debug") {
+    const tests = [
+      "/trains/search?from=RJT&to=MMCT&date=2026-12-15",
+      "/trains/between?from=RJT&to=MMCT&date=2026-12-15",
+      "/trains?from=RJT&to=MMCT&date=2026-12-15"
+    ];
+    let out = "Key present: " + (API_KEY ? "YES, starts " + API_KEY.slice(0, 4) : "NO") + "\n\n";
+    for (const base of ["https://api.irctc.dev/api/v1", "https://api.irctc.dev"]) {
+      for (const t of tests) {
+        try {
+          const r = await fetch(base + t, { headers: { "x-api-key": API_KEY, Accept: "application/json" } });
+          const txt = await r.text();
+          out += base + t + "\nSTATUS " + r.status + "\n" + txt.slice(0, 300) + "\n\n";
+        } catch (e) {
+          out += base + t + "\nERROR " + e.message + "\n\n";
+        }
+      }
+    }
+    res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
+    return res.end(out);
   }
 
   if (req.method === "POST" && req.url === "/api/find-routes") {
